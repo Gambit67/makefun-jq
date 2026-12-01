@@ -5,8 +5,13 @@
 // phase-1 solution is completed by an exact phase-2 search, so solutions keep improving
 // until a fixed node budget is spent. The search runs on six views of each cube — the three
 // phase-1 axes (the cube relabelled by two whole-cube rotations) times the cube and its
-// inverse — and keeps the shortest solution found. All budgets are node counts, never the
-// clock, so two executions on the same set answer byte for byte alike.
+// inverse — and keeps the shortest solution found. Phase 1 is pruned by the maximum of
+// three pairwise distance tables (slice+twist, slice+flip, twist+flip) and expands each
+// node's children best-first, in ascending phase-1 distance, evaluated through a cascade
+// of the tables so most children are rejected by the cheapest bound that applies; children
+// that cannot reach the subgroup in the remaining depth cost no budget. All budgets are
+// node counts, never the clock, so two executions on the same set answer byte for byte
+// alike.
 //
 // The cube constants (facelet order, cubie numbering, the six face turns) are the
 // competition's own, from the kit's generator/subject/cube.mjs (Kociemba's facelet order;
@@ -253,6 +258,10 @@ function initTables() {
     const slice = i % N_SLICE, flip = (i / N_SLICE) | 0;
     return T.flip[flip * 18 + m] * N_SLICE + sliceOf(T.FRtoBR[slice * 24 * 18 + m]);
   });
+  T.twistFlip = bfsTable(N_TWIST * N_FLIP, ALL, (i, m) => {
+    const twist = (i / N_FLIP) | 0, flip = i % N_FLIP;
+    return T.twist[twist * 18 + m] * N_FLIP + T.flip[flip * 18 + m];
+  });
   T.sliceURFtoDLFParity = bfsTable(N_SLICE2 * N_URFtoDLF * 2, MOVES2, (i, m) => {
     const parity = i % 2, slice = ((i / 2) | 0) % N_SLICE2, c = (i / 2 / N_SLICE2) | 0;
     return (T.URFtoDLF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
@@ -261,6 +270,8 @@ function initTables() {
     const parity = i % 2, slice = ((i / 2) | 0) % N_SLICE2, c = (i / 2 / N_SLICE2) | 0;
     return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
+  T.sliceMove = new Int32Array(N_SLICE * 18);
+  for (let sl = 0; sl < N_SLICE; sl++) for (let m = 0; m < 18; m++) T.sliceMove[sl * 18 + m] = sliceOf(T.FRtoBR[sl * 24 * 18 + m]);
   T.ready = true;
 }
 
@@ -324,7 +335,7 @@ function unrotateMoves(moves, rot) {
 }
 
 // ------------------------------------------------------------------ two-phase search
-const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice], T.twistFlip[twist * N_FLIP + flip]);
 const dist2 = (urtodf, urftodlf, sliceperm, parity) => Math.max(
   T.sliceURtoDFParity[(urtodf * N_SLICE2 + sliceperm) * 2 + parity],
   T.sliceURFtoDLFParity[(urftodlf * N_SLICE2 + sliceperm) * 2 + parity]);
@@ -380,23 +391,44 @@ function twoPhase(cube, maxLength, budget) {
       if (budget.n > budget.cap) return;
     }
   }
-  function phase1(depth, togo, flip, twist, slice, last) {
+  const CHM = [], CHF = [], CHT = [], CHS = [], CHD = [], CHO = [], CHC = new Int8Array(24);
+  for (let i = 0; i < 64; i++) { CHM.push(new Int8Array(18)); CHF.push(new Int32Array(18)); CHT.push(new Int32Array(18)); CHS.push(new Int32Array(18)); CHD.push(new Int8Array(18)); CHO.push(new Int8Array(18)); }
+  function phase1(depth, togo, flip, twist, slice, last, d0) {
     if (++budget.n > budget.cap) return;
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (d0 === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
     const next = NEXT1[last];
+    const ms = CHM[depth], fs = CHF[depth], ts = CHT[depth], ss = CHS[depth], ds = CHD[depth], ord = CHO[depth];
+    let cnt = 0;
+    CHC.fill(0);
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
+      const t2 = T.twist[twist * 18 + m], s2 = T.sliceMove[slice * 18 + m];
+      const b1 = T.sliceTwist[N_SLICE * t2 + s2];
+      if (b1 > togo - 1) continue;
+      const f2 = T.flip[flip * 18 + m];
+      const b2 = T.sliceFlip[N_SLICE * f2 + s2];
+      if (b2 > togo - 1) continue;
+      const dd = Math.max(b1, b2, T.twistFlip[t2 * N_FLIP + f2]);
+      if (dd > togo - 1) continue;
+      ms[cnt] = m; fs[cnt] = f2; ts[cnt] = t2; ss[cnt] = s2; ds[cnt] = dd; CHC[dd]++; cnt++;
+    }
+    let sum = 0;
+    for (let d = 0; d < CHC.length; d++) { const c = CHC[d]; CHC[d] = sum; sum += c; }
+    for (let i = 0; i < cnt; i++) ord[CHC[ds[i]]++] = i;
+    for (let i = 0; i < cnt; i++) {
+      const j = ord[i];
+      const m = ms[j];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], sliceOf(T.FRtoBR[slice * 24 * 18 + m]), (m / 3) | 0);
+      phase1(depth + 1, togo - 1, fs[j], ts[j], ss[j], (m / 3) | 0, ds[j]);
       if (budget.n > budget.cap) return;
     }
   }
-  for (let d1 = dist1(flip0, twist0, slice0); d1 < bestLen; d1++) {
-    phase1(0, d1, flip0, twist0, slice0, 6);
+  const d1min = dist1(flip0, twist0, slice0);
+  for (let d1 = d1min; d1 < bestLen; d1++) {
+    phase1(0, d1, flip0, twist0, slice0, 6, d1min);
     if (budget.n > budget.cap) break;
   }
   return best;
@@ -415,7 +447,7 @@ function invertSolution(moves) {
   return moves.slice().reverse().map((m) => ((m / 3) | 0) * 3 + (m % 3 === 1 ? 1 : m % 3 === 2 ? 0 : 2));
 }
 
-const NODE_CAP_PER_VIEW = 4500000;
+const NODE_CAP_PER_VIEW = 1050000;
 
 function solveCube(facelets) {
   let best = null, bestLen = 23;
